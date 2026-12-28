@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 
 namespace ideogram {
@@ -206,16 +207,19 @@ bool IdeogramPipeline::init(const std::string& model_dir, int gpu_id, int num_th
     spec.pad_token = "<|endoftext|>";
     const std::string vocab = model_dir + "/tokenizer/vocab.txt";
     const std::string merges = model_dir + "/tokenizer/merges.txt";
-    try
+    {
+        std::ifstream f_vocab(vocab);
+        std::ifstream f_merges(merges);
+        if (!f_vocab.good() || !f_merges.good())
+        {
+            err = "failed to open tokenizer files: " + vocab + " / " + merges;
+            return false;
+        }
+    }
     {
         auto tok = BpeTokenizer::LoadFromFiles(vocab, merges, spec, false, true, true);
         tok.SetAdditionalSpecialTokens({ "<|endoftext|>", "<|im_start|>", "<|im_end|>" }, false);
         tokenizer_ = std::make_unique<BpeTokenizer>(std::move(tok));
-    }
-    catch (const std::exception& e)
-    {
-        err = std::string("failed to load tokenizer: ") + e.what();
-        return false;
     }
 
     if (!time_mod_.load(model_dir + "/transformer/time_mod.bin", err))
