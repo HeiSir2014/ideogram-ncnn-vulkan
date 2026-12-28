@@ -407,6 +407,54 @@ bool IdeogramPipeline::run_dit_step(
 
     ncnn::Mat raw_out;
     {
+#if NCNN_VULKAN
+        const ncnn::VulkanDevice* vkdev = dit_blocks_.vulkan_device();
+        ncnn::VkAllocator* blob_alloc = vkdev ? vkdev->acquire_blob_allocator() : nullptr;
+        ncnn::VkAllocator* staging_alloc = vkdev ? vkdev->acquire_staging_allocator() : nullptr;
+        bool step_ok = true;
+        {
+            ncnn::Extractor ex = dit_blocks_.create_extractor();
+            if (blob_alloc && staging_alloc)
+            {
+                ex.set_blob_vkallocator(blob_alloc);
+                ex.set_workspace_vkallocator(blob_alloc);
+                ex.set_staging_vkallocator(staging_alloc);
+            }
+            if (ex.input("in0", packed) != 0 || ex.input("in1", cos_mat) != 0 ||
+                ex.input("in2", sin_mat) != 0 || ex.input("in3", block_mods) != 0 ||
+                ex.input("in4", final_scale) != 0)
+            {
+                err = "DiT input binding failed";
+                step_ok = false;
+            }
+            // Split 34 DiT layers across periodic Vulkan submits (every 6 layers, zero GPU->CPU copy)
+            // so high-res / long-prompt runs stay far below Windows WDDM TDR timeout.
+            if (step_ok && vkdev)
+            {
+                static const char* kCheckpoints[] = { "l05_out", "l11_out", "l17_out", "l23_out", "l29_out" };
+                for (const char* ckpt_name : kCheckpoints)
+                {
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::VkMat ckpt_gpu;
+                    if (ex.extract(ckpt_name, ckpt_gpu, cmd) != 0 || cmd.submit_and_wait() != 0)
+                    {
+                        err = std::string("DiT forward failed at ") + ckpt_name;
+                        step_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (step_ok && ex.extract("out0", raw_out) != 0)
+            {
+                err = "DiT forward failed";
+                step_ok = false;
+            }
+        }
+        // Destroy Extractor (and its VkMats) BEFORE reclaiming allocators!
+        if (vkdev && blob_alloc) vkdev->reclaim_blob_allocator(blob_alloc);
+        if (vkdev && staging_alloc) vkdev->reclaim_staging_allocator(staging_alloc);
+        if (!step_ok) return false;
+#else
         ncnn::Extractor ex = dit_blocks_.create_extractor();
         if (ex.input("in0", packed) != 0 || ex.input("in1", cos_mat) != 0 ||
             ex.input("in2", sin_mat) != 0 || ex.input("in3", block_mods) != 0 ||
@@ -415,6 +463,7 @@ bool IdeogramPipeline::run_dit_step(
             err = "DiT forward failed";
             return false;
         }
+#endif
     }
 
     // Slice image tokens [L_cond..total_seq), reorder (pi, pj, c) -> (c, pi, pj), and NEGATE velocity!
