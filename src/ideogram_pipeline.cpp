@@ -241,6 +241,7 @@ bool IdeogramPipeline::load_text_encoder(std::string& err)
     const std::string tb = model_dir_ + "/text_encoder/text_encoder.ncnn.bin";
     if (text_encoder_.load_param(tp.c_str()) != 0 || text_encoder_.load_model(tb.c_str()) != 0)
     {
+        text_encoder_.clear();
         err = "failed to load text_encoder from " + tp;
         return false;
     }
@@ -252,6 +253,7 @@ bool IdeogramPipeline::load_text_encoder(std::string& err)
     {
         err = "failed to load cond_proj from " + cp;
         text_encoder_.clear();
+        cond_proj_.clear();
         return false;
     }
     te_loaded_ = true;
@@ -273,6 +275,7 @@ bool IdeogramPipeline::load_dit(std::string& err)
     const std::string db = model_dir_ + "/transformer/blocks.ncnn.bin";
     if (dit_blocks_.load_param(dp.c_str()) != 0 || dit_blocks_.load_model(db.c_str()) != 0)
     {
+        dit_blocks_.clear();
         err = "failed to load DiT blocks from " + dp;
         return false;
     }
@@ -284,6 +287,10 @@ void IdeogramPipeline::unload_dit()
 {
     dit_blocks_.clear();
     dit_loaded_ = false;
+#if NCNN_VULKAN
+    dit_blob_allocator_.reset();
+    dit_staging_allocator_.reset();
+#endif
 }
 
 bool IdeogramPipeline::encode_prompt(const std::string& prompt, bool drop_assistant_tail, ncnn::Mat& text_proj_out, std::string& err)
@@ -316,9 +323,28 @@ bool IdeogramPipeline::encode_prompt(const std::string& prompt, bool drop_assist
     ncnn::Mat cos_te, sin_te;
     build_qwen3_text_rope(seq, cos_te, sin_te);
 
+#if NCNN_VULKAN
+    // Job-local scratch allocators: freed when this function returns instead of being cached
+    // in the device's pooled allocators for the lifetime of the engine.
+    std::unique_ptr<ncnn::VkBlobAllocator> te_blob_alloc;
+    std::unique_ptr<ncnn::VkStagingAllocator> te_staging_alloc;
+    if (const ncnn::VulkanDevice* vkdev = text_encoder_.vulkan_device())
+    {
+        te_blob_alloc.reset(new ncnn::VkBlobAllocator(vkdev));
+        te_staging_alloc.reset(new ncnn::VkStagingAllocator(vkdev));
+    }
+#endif
     ncnn::Mat raw_cond;
     {
         ncnn::Extractor ex = text_encoder_.create_extractor();
+#if NCNN_VULKAN
+        if (te_blob_alloc && te_staging_alloc)
+        {
+            ex.set_blob_vkallocator(te_blob_alloc.get());
+            ex.set_workspace_vkallocator(te_blob_alloc.get());
+            ex.set_staging_vkallocator(te_staging_alloc.get());
+        }
+#endif
         if (ex.input("in0", in_ids) != 0 || ex.input("in1", mask) != 0 ||
             ex.input("in2", cos_te) != 0 || ex.input("in3", sin_te) != 0 ||
             ex.extract("out0", raw_cond) != 0)
@@ -329,6 +355,14 @@ bool IdeogramPipeline::encode_prompt(const std::string& prompt, bool drop_assist
     }
     {
         ncnn::Extractor ex = cond_proj_.create_extractor();
+#if NCNN_VULKAN
+        if (te_blob_alloc && te_staging_alloc)
+        {
+            ex.set_blob_vkallocator(te_blob_alloc.get());
+            ex.set_workspace_vkallocator(te_blob_alloc.get());
+            ex.set_staging_vkallocator(te_staging_alloc.get());
+        }
+#endif
         if (ex.input("in0", raw_cond) != 0 || ex.extract("out0", text_proj_out) != 0)
         {
             err = "cond_proj inference failed";
@@ -409,8 +443,13 @@ bool IdeogramPipeline::run_dit_step(
     {
 #if NCNN_VULKAN
         const ncnn::VulkanDevice* vkdev = dit_blocks_.vulkan_device();
-        ncnn::VkAllocator* blob_alloc = vkdev ? vkdev->acquire_blob_allocator() : nullptr;
-        ncnn::VkAllocator* staging_alloc = vkdev ? vkdev->acquire_staging_allocator() : nullptr;
+        if (vkdev && (!dit_blob_allocator_ || !dit_staging_allocator_))
+        {
+            dit_blob_allocator_.reset(new ncnn::VkBlobAllocator(vkdev));
+            dit_staging_allocator_.reset(new ncnn::VkStagingAllocator(vkdev));
+        }
+        ncnn::VkAllocator* blob_alloc = dit_blob_allocator_.get();
+        ncnn::VkAllocator* staging_alloc = dit_staging_allocator_.get();
         bool step_ok = true;
         {
             ncnn::Extractor ex = dit_blocks_.create_extractor();
@@ -450,9 +489,8 @@ bool IdeogramPipeline::run_dit_step(
                 step_ok = false;
             }
         }
-        // Destroy Extractor (and its VkMats) BEFORE reclaiming allocators!
-        if (vkdev && blob_alloc) vkdev->reclaim_blob_allocator(blob_alloc);
-        if (vkdev && staging_alloc) vkdev->reclaim_staging_allocator(staging_alloc);
+        // Extractor (and its VkMats) is destroyed before this scope exits; the job-local
+        // scratch allocators are reused across steps and freed in unload_dit().
         if (!step_ok) return false;
 #else
         ncnn::Extractor ex = dit_blocks_.create_extractor();
@@ -697,6 +735,14 @@ bool IdeogramPipeline::generate(
     timings_out = Timings{};
     cancel_requested_.store(false, std::memory_order_relaxed);
     const auto t_total0 = std::chrono::steady_clock::now();
+
+    // Release every resident weight/scratch allocation on all exits (success, failure, cancel)
+    // so a failed step can never leave multi-GB nets pinned in VRAM between jobs.
+    struct UnloadOnExit
+    {
+        IdeogramPipeline* self;
+        ~UnloadOnExit() { self->unload_all(); }
+    } unload_on_exit{ this };
 
     if (params.width <= 0 || params.height <= 0 || (params.width % 16) != 0 || (params.height % 16) != 0)
     {

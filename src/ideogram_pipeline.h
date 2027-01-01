@@ -124,6 +124,12 @@ private:
     bool te_loaded_ = false;
     bool dit_loaded_ = false;
     std::atomic<bool> cancel_requested_{false};
+#if NCNN_VULKAN
+    // Job-local DiT scratch allocators, destroyed in unload_dit() so activation/workspace
+    // VRAM is released back to the driver when a job ends (never retained in the device pool).
+    std::unique_ptr<ncnn::VkBlobAllocator> dit_blob_allocator_;
+    std::unique_ptr<ncnn::VkStagingAllocator> dit_staging_allocator_;
+#endif
 };
 
 } // namespace ideogram
